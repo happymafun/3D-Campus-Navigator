@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>汕头大学东海岸校区 · E栋教学楼 3D 室内导览</title>
+  <link rel="stylesheet" href="./src/styles/main.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "vue": "./vendor/vue.esm-browser.prod.js",
+        "three": "./vendor/three.module.min.js",
+        "three/addons/controls/OrbitControls.js": "./vendor/OrbitControls.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app" v-cloak>
+    <!-- 3D Three.js 画布容器 -->
+    <div ref="canvasContainer" class="viewport-3d"></div>
+
+    <!-- 鼠标悬停教室提示条 -->
+    <div
+      v-if="hoveredRoom"
+      class="hover-tooltip"
+      :style="{ left: hoverPos.x + 14 + 'px', top: hoverPos.y - 12 + 'px' }"
+    >
+      <span class="tooltip-floor">{{ hoveredRoom.floor }}F</span>
+      <span class="tooltip-tower" :class="'tower-' + hoveredRoom.tower">{{ getTowerLabel(hoveredRoom.tower) }}</span>
+      <span class="tooltip-name">{{ hoveredRoom.name }}</span>
+    </div>
+
+    <!-- 左侧主控面板（搜索 + 路径规划 + 分步指引） -->
+    <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-4h6v4M9 11h.01M15 11h.01M9 14h.01M15 14h.01" />
+            </svg>
+          </div>
+          <div>
+            <h1>{{ building.name }}</h1>
+            <p>{{ building.subtitle }}</p>
+          </div>
+        </div>
+        <button
+          class="icon-btn"
+          type="button"
+          :title="sidebarCollapsed ? '展开面板' : '收起面板'"
+          @click="sidebarCollapsed = !sidebarCollapsed"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path v-if="!sidebarCollapsed" d="M15 18l-6-6 6-6" />
+            <path v-else d="M9 18l6-6-6-6" />
+          </svg>
+        </button>
+      </div>
+
+      <div v-show="!sidebarCollapsed" class="sidebar-body">
+        <!-- 1. 教室实时搜索 -->
+        <section class="panel-section search-section">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" />
+              <path d="M21 21l-4.35-4.35" />
+            </svg>
+            <input
+              v-model.trim="searchQuery"
+              type="text"
+              placeholder="搜索教室号 / 类型（如 E406、320、机房、文科实验室、北塔）"
+              @focus="searchFocused = true"
+              @blur="onSearchBlur"
+            />
+            <button v-if="searchQuery" class="clear-input-btn" type="button" @click="searchQuery = ''">×</button>
+          </div>
+
+          <div v-if="searchFocused && searchResults.length > 0" class="search-dropdown">
+            <button
+              v-for="room in searchResults"
+              :key="room.id"
+              type="button"
+              class="search-item"
+              @mousedown.prevent="selectRoomFromSearch(room)"
+            >
+              <span class="floor-pill">{{ room.floor }}F</span>
+              <div class="search-item-info">
+                <div class="search-item-name">
+                  {{ room.name }}
+                  <span class="tower-pill" :class="'tower-' + room.tower">{{ getTowerLabel(room.tower) }}</span>
+                </div>
+                <div class="search-item-sub">{{ getRoomTypeMeta(room.type).label }}</div>
+              </div>
+              <span class="search-item-go">定位 →</span>
+            </button>
+          </div>
+          <div v-else-if="searchFocused && searchQuery && searchResults.length === 0" class="search-dropdown empty">
+            未找到匹配 “{{ searchQuery }}” 的教室或设施
+          </div>
+        </section>
+
+        <!-- 南北塔互通规则提示 -->
+        <div class="connectivity-tip">
+          <strong>互通规则：</strong>仅 3F 教室南北塔互通，2F 东侧与 4F 西侧连廊互通，其余楼层不互通（6F–8F 仅南塔）。
+        </div>
+
+        <!-- 2. 跨楼层路线规划器 -->
+        <section class="panel-section nav-card">
+          <div class="section-title-row">
+            <h2>室内路线导航</h2>
+            <button v-if="activeRoute" class="text-btn danger" type="button" @click="clearRoute">
+              清除路线
+            </button>
+          </div>
+
+          <div class="route-inputs">
+            <div class="route-field">
+              <span class="dot start-dot" title="起点"></span>
+              <label for="start-select">起点</label>
+              <select id="start-select" v-model="startRoomId">
+                <option value="">请选择起点...</option>
+                <optgroup v-for="group in groupedRooms" :key="'s-' + group.level" :label="group.label">
+                  <option v-for="r in group.rooms" :key="r.id" :value="r.id">
+                    {{ r.name }}
+                  </option>
+                </optgroup>
+              </select>
+            </div>
+
+            <button class="swap-btn" type="button" title="互换起点与终点" @click="swapEndpoints">
+              ⇅
+            </button>
+
+            <div class="route-field">
+              <span class="dot end-dot" title="终点"></span>
+              <label for="end-select">终点</label>
+              <select id="end-select" v-model="endRoomId">
+                <option value="">请选择目标教室...</option>
+                <optgroup v-for="group in groupedRooms" :key="'e-' + group.level" :label="group.label">
+                  <option v-for="r in group.rooms" :key="r.id" :value="r.id">
+                    {{ r.name }}
+                  </option>
+                </optgroup>
+              </select>
+            </div>
+          </div>
+
+          <!-- 导航策略切换 -->
+          <div class="mode-tabs" role="tablist" aria-label="导航策略">
+            <button
+              v-for="m in routeModes"
+              :key="m.id"
+              type="button"
+              class="mode-tab"
+              :class="{ active: routeMode === m.id }"
+              :title="m.desc"
+              @click="changeRouteMode(m.id)"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="primary-btn"
+            :disabled="!startRoomId || !endRoomId || startRoomId === endRoomId"
+            @click="calculateRoute"
+          >
+            生成 3D 导航路线
+          </button>
+
+          <p v-if="routeError" class="error-tip">{{ routeError }}</p>
+        </section>
+
+        <!-- 3A. 激活路线结果与分步指引 -->
+        <section v-if="activeRoute" class="panel-section route-result">
+          <div class="route-metrics">
+            <div class="metric">
+              <span class="metric-val">{{ activeRoute.walkMeters }}m</span>
+              <span class="metric-label">步行距离</span>
+            </div>
+            <div class="metric">
+              <span class="metric-val">{{ activeRoute.estimatedText }}</span>
+              <span class="metric-label">预计耗时</span>
+            </div>
+            <div class="metric">
+              <span class="metric-val">
+                {{ activeRoute.floorChanges === 0 ? (activeRoute.crossesTower ? '同层跨塔' : '同层') : activeRoute.usedElevator ? '电梯换层' : '步梯换层' }}
+              </span>
+              <span class="metric-label">
+                {{ activeRoute.floorChanges === 0 ? `${activeRoute.startRoom.floor}F 内` : `跨 ${activeRoute.floorChanges} 层${activeRoute.crossesTower ? ' · 跨塔' : ''}` }}
+              </span>
+            </div>
+          </div>
+
+          <div v-if="activeRoute.involvedFloors.length > 1 && !isExploded" class="explode-hint-banner">
+            <span>跨楼层路线已生成，展开楼层可更清晰查看路径</span>
+            <button type="button" class="mini-btn" @click="toggleExploded(true)">展开楼层</button>
+          </div>
+
+          <div class="steps-header">
+            <h3>分步步行指引</h3>
+            <span class="steps-count">共 {{ activeRoute.steps.length }} 步</span>
+          </div>
+
+          <ol class="step-list">
+            <li
+              v-for="(step, idx) in activeRoute.steps"
+              :key="idx"
+              class="step-item"
+              @click="focusFloorFromStep(step.floor)"
+            >
+              <span class="step-badge" :class="'badge-' + step.icon">
+                <template v-if="step.icon === 'start'">起</template>
+                <template v-else-if="step.icon === 'end'">终</template>
+                <template v-else-if="step.icon === 'elevator'">梯</template>
+                <template v-else-if="step.icon === 'stairs'">步</template>
+                <template v-else-if="step.icon === 'bridge'">廊</template>
+                <template v-else>{{ idx }}</template>
+              </span>
+              <div class="step-content">
+                <div class="step-title">{{ step.title }}</div>
+                <div class="step-detail">{{ step.detail }}</div>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 3B. 未生成路线时显示快捷示范路线 -->
+        <section v-else class="panel-section quick-demos">
+          <div class="section-title-row">
+            <h3>快捷示范路线（一键体验）</h3>
+          </div>
+          <div class="demo-list">
+            <button
+              v-for="demo in quickDemos"
+              :key="demo.label"
+              type="button"
+              class="demo-chip"
+              @click="applyQuickDemo(demo)"
+            >
+              <div class="demo-chip-title">{{ demo.label }}</div>
+              <div class="demo-chip-sub">{{ demo.sub }}</div>
+            </button>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- 右侧楼层切换器与 3D 视图控制条 -->
+    <div class="right-controls">
+      <div class="control-stack floor-stack">
+        <button
+          type="button"
+          class="floor-btn"
+          :class="{ active: activeFloor === null }"
+          @click="selectFloor(null)"
+        >
+          全楼
+        </button>
+        <button
+          v-for="f in reversedFloors"
+          :key="f.level"
+          type="button"
+          class="floor-btn"
+          :class="{ active: activeFloor === f.level }"
+          :title="f.name"
+          @click="selectFloor(f.level)"
+        >
+          {{ f.code }}
+        </button>
+      </div>
+
+      <div class="control-stack action-stack">
+        <button
+          type="button"
+          class="tool-btn"
+          :class="{ active: isExploded }"
+          title="将 8 个楼层垂直展开，便于观察内部结构与跨塔路线"
+          @click="toggleExploded()"
+        >
+          <span class="tool-icon">⇕</span>
+          <span>{{ isExploded ? '合并楼层' : '楼层展开' }}</span>
+        </button>
+        <button
+          type="button"
+          class="tool-btn"
+          :class="{ active: showLabels }"
+          title="切换 3D 教室门牌显示"
+          @click="toggleLabels"
+        >
+          <span class="tool-icon">Aa</span>
+          <span>{{ showLabels ? '隐藏标签' : '显示标签' }}</span>
+        </button>
+        <button
+          type="button"
+          class="tool-btn"
+          title="恢复默认 3D 鸟瞰视角"
+          @click="resetCamera"
+        >
+          <span class="tool-icon">↺</span>
+          <span>重置视角</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 右下角：选中教室详情卡片 -->
+    <transition name="card-fade">
+      <section v-if="selectedRoom" class="room-detail-card">
+        <div class="detail-header">
+          <div class="detail-badges">
+            <span class="floor-pill solid">{{ selectedRoom.floor }}F</span>
+            <span class="tower-pill" :class="'tower-' + selectedRoom.tower">{{ getTowerLabel(selectedRoom.tower) }}</span>
+            <span
+              class="type-pill"
+              :style="{
+                background: getRoomTypeMeta(selectedRoom.type).badgeBg,
+                color: getRoomTypeMeta(selectedRoom.type).badgeText,
+              }"
+            >
+              {{ getRoomTypeMeta(selectedRoom.type).label }}
+            </span>
+          </div>
+          <button class="close-btn" type="button" title="关闭详情" @click="closeRoomDetail">×</button>
+        </div>
+
+        <h3 class="detail-title">{{ selectedRoom.name }}</h3>
+        <p class="detail-desc">{{ selectedRoom.description }}</p>
+
+        <div class="detail-meta">
+          <span v-if="selectedRoom.type === 'restricted'" class="meta-chip warn">需凭权限通行</span>
+          <span v-if="selectedRoom.capacity" class="meta-chip">容纳 {{ selectedRoom.capacity }} 人</span>
+          <span v-for="eq in selectedRoom.equipment" :key="eq" class="meta-chip">{{ eq }}</span>
+        </div>
+
+        <div class="detail-actions">
+          <button type="button" class="secondary-btn" @click="setAsStart(selectedRoom)">
+            设为起点
+          </button>
+          <button type="button" class="primary-btn compact" @click="setAsEndAndNavigate(selectedRoom)">
+            设为终点并导航
+          </button>
+        </div>
+      </section>
+    </transition>
+
+    <!-- 底部图例与操作提示 -->
+    <footer class="bottom-bar">
+      <div class="legend">
+        <span v-for="item in legendItems" :key="item.key" class="legend-item">
+          <i class="legend-swatch" :style="{ background: item.bg, borderColor: item.border }"></i>
+          {{ item.label }}
+        </span>
+      </div>
+      <div class="controls-hint">
+        左键旋转 · 右键平移 · 滚轮缩放 · 点击任意教室选定起终点
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
